@@ -1,0 +1,2320 @@
+name: Build Zokii Menu PKG
+
+on:
+  workflow_dispatch:
+    inputs:
+      scripts_zip_url:
+        description: 'Optional URL to a ZIP containing compatible C/C++ scripts'
+        required: false
+        type: string
+        default: ''
+      title_id:
+        description: 'PS4 PKG Title ID (9 chars)'
+        required: false
+        type: string
+        default: 'ZKII10000'
+      app_title:
+        description: 'PS4 PKG Application Title'
+        required: false
+        type: string
+        default: 'Zokii Menu 1.0'
+      game_title_ids:
+        description: 'GTA V title IDs for GoldHEN plugins.ini, comma separated'
+        required: false
+        type: string
+        default: 'CUSA00419,CUSA00411,CUSA00572'
+
+jobs:
+  build_pkg:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y python3 unzip curl build-essential clang lld
+
+      - name: Generate base sources and menu
+        run: |
+          set -euo pipefail
+          mkdir -p src data/scripts scripts_c scripts_cpp c_sdk pkg_out
+
+          cat > c_sdk/shim.h <<'ZOKII_EOF'
+          #pragma once
+          #define GAME_VERSION 100
+          #include <stdint.h>
+          #include <stddef.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          void* invoke_native(uint64_t hash, const uint64_t* args, int argc);
+          uint64_t FloatToU64(float f);
+          void xprint_text(const char* str, int ms);
+          #ifdef __cplusplus
+          }
+          #endif
+          ZOKII_EOF
+
+          cat > src/zk.h <<'ZOKII_EOF'
+          #pragma once
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <string.h>
+          #include <string>
+          #include <vector>
+          #include <functional>
+
+          namespace zk {
+
+          void log(const char* fmt, ...);
+          uint32_t joaat(const char* s);
+          std::vector<std::string> split(const std::string& s);
+          std::string lower(std::string s);
+
+          namespace hook {
+          bool init_module();
+          uintptr_t scan(const char* pattern);
+          uintptr_t resolve(uintptr_t at, const char* kind, int off);
+          bool callsite(uintptr_t at, void* stub, uintptr_t* orig);
+          bool module_range(uintptr_t* lo, uintptr_t* hi);
+          bool readable(uintptr_t addr, size_t len);
+          void rw_regions(uintptr_t lo, uintptr_t hi,
+                          const std::function<void(uintptr_t, uintptr_t)>& f);
+          size_t replace_qword(uint64_t from, uint64_t to, const void* skip);
+          }
+
+          namespace cfg {
+          uintptr_t find(const char* name);
+          }
+
+          namespace game {
+          bool init();
+          bool ready();
+          uint64_t call_raw(const char* name, const uint64_t* a, int n, uint64_t* ret);
+          uint64_t call_hash(uint64_t hash, const uint64_t* a, int n, uint64_t* ret);
+          bool install_tick_hook(void (*fn)());
+          uintptr_t table_addr();
+
+          template <typename T>
+          inline uint64_t arg(T v) {
+            static_assert(sizeof(T) <= 8, "native arg too large");
+            uint64_t r = 0;
+            memcpy(&r, &v, sizeof(T));
+            return r;
+          }
+
+          template <typename R = int, typename... A>
+          inline R call(const char* name, A... a) {
+            uint64_t args[sizeof...(A) + 1] = {arg(a)...};
+            uint64_t ret[4] = {0, 0, 0, 0};
+            call_raw(name, args, (int)sizeof...(A), ret);
+            R out;
+            memcpy(&out, &ret[0], sizeof(R));
+            return out;
+          }
+
+          void rect(float cx, float cy, float w, float h, int r, int g, int b, int a);
+          void text(const char* s, float x, float y, float scale, int r, int g, int b, int a, bool center = false);
+          void coords(int entity, float out[3]);
+          }
+
+          namespace input {
+          void init();
+          void poll();
+          bool held(uint32_t btn);
+          bool pressed(uint32_t btn);
+          bool repeat(uint32_t dpadBtn);
+          }
+
+          struct State {
+            bool god = false, neverWanted = false, superJump = false;
+            bool fastRun = false, fastSwim = false, infAmmo = false, vehGod = false;
+            bool invisible = false, noRagdoll = false, infStamina = false;
+            bool explAmmo = false, fireAmmo = false, explMelee = false, blackout = false;
+            float runMult = 1.3f;
+            float gameSpeed = 1.0f;
+          };
+          extern State S;
+
+          namespace features {
+          void tick();
+          bool run(const std::string& cmd, const std::vector<std::string>& args);
+          bool run_line(const std::string& line);
+          }
+
+          namespace cmods {
+          size_t count();
+          const char* name(size_t idx);
+          bool enabled(size_t idx);
+          void toggle(size_t idx);
+          void run_once(size_t idx);
+          void tick();
+          }
+
+          namespace zscript {
+          bool run_file(const std::string& path);
+          void stop();
+          void tick(int dtMs);
+          bool running();
+          std::vector<std::string> list();
+          }
+
+          namespace menu {
+          void init();
+          void update();
+          void draw();
+          void toast(const std::string& msg, int frames = 150);
+          }
+
+          namespace installer {
+          std::string credits_text();
+          bool install_menu_and_plugin(std::string* status_out);
+          }
+
+          }  // namespace zk
+          ZOKII_EOF
+
+          cat > src/hook.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <stdarg.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+
+          struct ZkModSeg { void* address; uint32_t size; int32_t prot; };
+          struct ZkModInfo {
+            size_t size;
+            char name[256];
+            ZkModSeg segmentInfo[4];
+            uint32_t numSegments;
+            uint8_t fingerprint[20];
+          };
+          struct ZkVQInfo {
+            void* start;
+            void* end;
+            int64_t offset;
+            int32_t protection;
+            int32_t memoryType;
+            uint32_t flags;
+            char name[32];
+          };
+          static_assert(sizeof(ZkModInfo) == 0x160, "module info layout");
+          static_assert(sizeof(ZkVQInfo) == 0x48, "virtual query info layout");
+
+          extern "C" {
+          int zk_GetModuleList(int32_t* list, size_t max, size_t* actual) __attribute__((weak)) __asm__("sceKernelGetModuleList");
+          int zk_GetModuleInfo(int32_t handle, ZkModInfo* info) __attribute__((weak)) __asm__("sceKernelGetModuleInfo");
+          int zk_VirtualQuery(const void* addr, int flags, ZkVQInfo* info, size_t infoSize) __attribute__((weak)) __asm__("sceKernelVirtualQuery");
+          int zk_Mprotect(void* addr, size_t len, int prot) __attribute__((weak)) __asm__("sceKernelMprotect");
+          }
+
+          namespace zk {
+
+          void log(const char* fmt, ...) {
+            FILE* f = fopen("/data/zokii/log.txt", "a");
+            if (!f) return;
+            va_list ap;
+            va_start(ap, fmt);
+            vfprintf(f, fmt, ap);
+            va_end(ap);
+            fputc('\n', f);
+            fclose(f);
+          }
+
+          uint32_t joaat(const char* s) {
+            uint32_t h = 0;
+            for (; *s; s++) {
+              char c = *s;
+              if (c >= 'A' && c <= 'Z') c += 32;
+              h += (uint8_t)c;
+              h += h << 10;
+              h ^= h >> 6;
+            }
+            h += h << 3;
+            h ^= h >> 11;
+            h += h << 15;
+            return h;
+          }
+
+          std::vector<std::string> split(const std::string& s) {
+            std::vector<std::string> out;
+            std::string cur;
+            for (char c : s) {
+              if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                if (!cur.empty()) out.push_back(cur), cur.clear();
+              } else {
+                cur += c;
+              }
+            }
+            if (!cur.empty()) out.push_back(cur);
+            return out;
+          }
+
+          std::string lower(std::string s) {
+            for (auto& c : s)
+              if (c >= 'A' && c <= 'Z') c += 32;
+            return s;
+          }
+
+          static std::string trim(const std::string& s) {
+            size_t a = s.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) return "";
+            size_t b = s.find_last_not_of(" \t\r\n");
+            return s.substr(a, b - a + 1);
+          }
+
+          namespace hook {
+          static uintptr_t g_base = 0;
+          static size_t g_size = 0;
+          static uintptr_t g_lo = 0, g_hi = 0;
+
+          bool init_module() {
+            if (!zk_GetModuleList || !zk_GetModuleInfo) {
+              log("kernel module symbols unavailable in host/stub build");
+              return false;
+            }
+            int32_t mods[256];
+            size_t n = 0;
+            if (zk_GetModuleList(mods, 256, &n) != 0) return false;
+            for (size_t i = 0; i < n; i++) {
+              ZkModInfo mi;
+              memset(&mi, 0, sizeof(mi));
+              mi.size = sizeof(mi);
+              if (zk_GetModuleInfo(mods[i], &mi) != 0) continue;
+              size_t sz = (size_t)mi.segmentInfo[0].size;
+              if (sz > g_size) {
+                g_size = sz;
+                g_base = (uintptr_t)mi.segmentInfo[0].address;
+                uintptr_t lo = ~(uintptr_t)0, hi = 0;
+                for (int s = 0; s < 4; s++) {
+                  uintptr_t a = (uintptr_t)mi.segmentInfo[s].address;
+                  size_t z = (size_t)mi.segmentInfo[s].size;
+                  if (!a || !z) continue;
+                  if (a < lo) lo = a;
+                  if (a + z > hi) hi = a + z;
+                }
+                g_lo = lo;
+                g_hi = hi;
+              }
+            }
+            log("main module text: base=%p size=%zu", (void*)g_base, g_size);
+            return g_base && g_size;
+          }
+
+          static bool vq(uintptr_t a, bool next, ZkVQInfo& qi) {
+            if (!zk_VirtualQuery) return false;
+            memset(&qi, 0, sizeof(qi));
+            return zk_VirtualQuery((const void*)a, next ? 1 : 0, &qi, sizeof(qi)) == 0;
+          }
+
+          bool module_range(uintptr_t* lo, uintptr_t* hi) {
+            if (!g_lo || g_hi <= g_lo) return false;
+            *lo = g_lo;
+            *hi = g_hi;
+            return true;
+          }
+
+          bool readable(uintptr_t a, size_t n) {
+            ZkVQInfo qi;
+            if (!vq(a, false, qi)) return false;
+            return (qi.protection & 1) && a + n <= (uintptr_t)qi.end;
+          }
+
+          static void each_region(const std::function<void(const ZkVQInfo&)>& f) {
+            uintptr_t a = 0;
+            for (int guard = 0; guard < 200000; guard++) {
+              ZkVQInfo qi;
+              if (!vq(a, true, qi)) break;
+              f(qi);
+              uintptr_t e = (uintptr_t)qi.end;
+              if (e <= a) break;
+              a = e;
+            }
+          }
+
+          void rw_regions(uintptr_t lo, uintptr_t hi, const std::function<void(uintptr_t, uintptr_t)>& f) {
+            each_region([&](const ZkVQInfo& qi) {
+              if ((qi.protection & 3) != 3) return;
+              uintptr_t s = (uintptr_t)qi.start, e = (uintptr_t)qi.end;
+              if (hi) {
+                if (e <= lo || s >= hi) return;
+                if (s < lo) s = lo;
+                if (e > hi) e = hi;
+              }
+              if (e > s) f(s, e);
+            });
+          }
+
+          size_t replace_qword(uint64_t from, uint64_t to, const void* skip) {
+            size_t n = 0;
+            rw_regions(0, 0, [&](uintptr_t s, uintptr_t e) {
+              for (uintptr_t p = (s + 7) & ~(uintptr_t)7; p + 8 <= e; p += 8) {
+                uint64_t* q = (uint64_t*)p;
+                if (*q == from && (const void*)q != skip) {
+                  *q = to;
+                  n++;
+                }
+              }
+            });
+            return n;
+          }
+
+          uintptr_t scan(const char* pat) {
+            std::vector<uint8_t> bytes, mask;
+            for (const char* p = pat; *p;) {
+              while (*p == ' ') p++;
+              if (!*p) break;
+              if (*p == '?') {
+                bytes.push_back(0);
+                mask.push_back(0);
+                while (*p == '?') p++;
+              } else {
+                char t[3] = {p[0], p[1], 0};
+                bytes.push_back((uint8_t)strtoul(t, nullptr, 16));
+                mask.push_back(1);
+                p += 2;
+              }
+            }
+            size_t n = bytes.size();
+            if (!n || !g_base || g_size < n) return 0;
+            const uint8_t* mem = (const uint8_t*)g_base;
+            size_t last = g_size - n;
+            for (size_t i = 0; i <= last; i++) {
+              if (mask[0] && mem[i] != bytes[0]) continue;
+              size_t j = 1;
+              for (; j < n; j++)
+                if (mask[j] && mem[i + j] != bytes[j]) break;
+              if (j == n) return g_base + i;
+            }
+            return 0;
+          }
+
+          uintptr_t resolve(uintptr_t at, const char* kind, int off) {
+            uintptr_t p = at + off;
+            if (!strcmp(kind, "abs")) return p;
+            if (!strcmp(kind, "call")) return p + 5 + *(int32_t*)(p + 1);
+            if (!strcmp(kind, "rip")) return p + 4 + *(int32_t*)p;
+            return 0;
+          }
+
+          static bool unprotect(uintptr_t a, size_t n) {
+            if (!zk_Mprotect) return false;
+            uintptr_t s = a & ~(uintptr_t)0xFFF;
+            size_t len = ((a + n + 0xFFF) & ~(uintptr_t)0xFFF) - s;
+            return zk_Mprotect((void*)s, len, 7) == 0;
+          }
+
+          static uintptr_t find_cave() {
+            const uint8_t* mem = (const uint8_t*)g_base;
+            for (size_t i = 0; i + 16 < g_size; i++) {
+              if (mem[i] != 0xCC) continue;
+              size_t j = 1;
+              while (j < 16 && mem[i + j] == 0xCC) j++;
+              if (j == 16) return g_base + i;
+              i += j;
+            }
+            return 0;
+          }
+
+          bool callsite(uintptr_t at, void* stub, uintptr_t* orig) {
+            uint8_t* p = (uint8_t*)at;
+            if (p[0] != 0xE8) {
+              log("callsite %p is not E8 (found %02X)", (void*)at, p[0]);
+              return false;
+            }
+            *orig = at + 5 + *(int32_t*)(p + 1);
+            uintptr_t cave = find_cave();
+            if (!cave) {
+              log("no code cave found");
+              return false;
+            }
+            long long rel = (long long)cave - (long long)(at + 5);
+            if (rel > 0x7FFFFFFFLL || rel < -0x80000000LL) {
+              log("cave out of rel32 range");
+              return false;
+            }
+            uint8_t code[14] = {0xFF, 0x25, 0, 0, 0, 0};
+            memcpy(code + 6, &stub, 8);
+            if (!unprotect(cave, 14) || !unprotect(at, 5)) {
+              log("mprotect failed");
+              return false;
+            }
+            memcpy((void*)cave, code, 14);
+            int32_t r32 = (int32_t)rel;
+            memcpy(p + 1, &r32, 4);
+            return true;
+          }
+          }  // namespace hook
+
+          namespace cfg {
+          uintptr_t find(const char* name) {
+            FILE* f = fopen("/data/zokii/sigs.txt", "r");
+            if (!f) {
+              log("sigs.txt missing");
+              return 0;
+            }
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+              std::string s = trim(line);
+              if (s.empty() || s[0] == '#') continue;
+              size_t eq = s.find('=');
+              if (eq == std::string::npos) continue;
+              if (trim(s.substr(0, eq)) != name) continue;
+              std::string rest = s.substr(eq + 1);
+              size_t a = rest.find('|');
+              size_t b = (a == std::string::npos) ? a : rest.find('|', a + 1);
+              if (a == std::string::npos || b == std::string::npos) continue;
+              std::string pat = trim(rest.substr(0, a));
+              std::string kind = trim(rest.substr(a + 1, b - a - 1));
+              int off = atoi(rest.substr(b + 1).c_str());
+              uintptr_t at = hook::scan(pat.c_str());
+              if (at) {
+                fclose(f);
+                log("sig '%s' matched at %p", name, (void*)at);
+                return hook::resolve(at, kind.c_str(), off);
+              }
+            }
+            fclose(f);
+            log("no signature matched for '%s'", name);
+            return 0;
+          }
+          }  // namespace cfg
+
+          }  // namespace zk
+          ZOKII_EOF
+
+          cat > src/game.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <unordered_map>
+          #include <stdio.h>
+          #include <stdlib.h>
+
+          extern "C" {
+          uint64_t zk_GetProcessTime(void) __attribute__((weak)) __asm__("sceKernelGetProcessTime");
+          }
+
+          namespace zk {
+          namespace game {
+
+          struct Ctx {
+            uint64_t* ret;
+            uint32_t argc;
+            uint32_t pad0;
+            uint64_t* args;
+            uint32_t dataCount;
+            uint32_t data[48];
+          };
+          typedef void (*Handler)(Ctx*);
+
+          static uintptr_t g_table = 0;
+          static int g_hashOff = 0x48;
+          static std::unordered_map<std::string, uint64_t> g_hash;
+          static std::unordered_map<std::string, Handler> g_cache;
+
+          uintptr_t table_addr() { return g_table; }
+          bool ready() { return g_table != 0; }
+
+          static bool plausible(uint64_t v) { return v >= 0x10000 && v < 0x0000800000000000ULL && (v & 7) == 0; }
+
+          static int check_candidate(uintptr_t p, int off, int* nonnull) {
+            const uint64_t* t = (const uint64_t*)p;
+            int nn = 0, good = 0;
+            for (int i = 0; i < 256; i++) {
+              uint64_t v = t[i];
+              if (!v) continue;
+              if (!plausible(v)) return -1;
+              if (!hook::readable((uintptr_t)v, (size_t)off + 64)) return -1;
+              nn++;
+              uint64_t h = *(const uint64_t*)(v + off);
+              if ((h & 0xFF) == (uint64_t)i) good++;
+            }
+            *nonnull = nn;
+            return good;
+          }
+
+          static uint64_t now_us() {
+            return zk_GetProcessTime ? zk_GetProcessTime() : 0;
+          }
+
+          static bool scan_range(uintptr_t lo, uintptr_t hi, uint64_t deadlineUs, int* bestGood, uintptr_t* bestAddr, int* bestOff) {
+            static const int kOffs[] = {0x48, 0x40, 0x50, 0x38, 0x58, 0x60};
+            bool found = false;
+            hook::rw_regions(lo, hi, [&](uintptr_t s, uintptr_t e) {
+              if (found) return;
+              uint32_t tick = 0;
+              for (uintptr_t p = (s + 7) & ~(uintptr_t)7; p + 256 * 8 <= e && !found; p += 8) {
+                if (deadlineUs && (++tick & 0xFFFF) == 0 && now_us() > deadlineUs) return;
+                const uint64_t* t = (const uint64_t*)p;
+                int nn16 = 0;
+                bool bad = false;
+                for (int i = 0; i < 16; i++) {
+                  uint64_t v = t[i];
+                  if (!v) continue;
+                  if (!plausible(v)) { bad = true; break; }
+                  nn16++;
+                }
+                if (bad || nn16 < 12) continue;
+                for (int off : kOffs) {
+                  int nn = 0;
+                  int g = check_candidate(p, off, &nn);
+                  if (g > *bestGood) { *bestGood = g; *bestAddr = p; *bestOff = off; }
+                  if (g >= 0 && nn >= 150 && g >= nn - 2) {
+                    g_table = p;
+                    g_hashOff = off;
+                    found = true;
+                    break;
+                  }
+                }
+              }
+            });
+            return found;
+          }
+
+          static bool find_table() {
+            int bestGood = -1, bestOff = 0;
+            uintptr_t bestAddr = 0;
+            uintptr_t lo = 0, hi = 0;
+            if (hook::module_range(&lo, &hi)) {
+              log("scanning game data %p-%p for the native table", (void*)lo, (void*)hi);
+              if (scan_range(lo, hi, 0, &bestGood, &bestAddr, &bestOff)) {
+                log("native table FOUND in module data at %p (hash offset 0x%X)", (void*)g_table, g_hashOff);
+                return true;
+              }
+            }
+            log("not in module data; scanning heap for up to 6 seconds");
+            uint64_t deadline = now_us() + 6000000ULL;
+            if (scan_range(0, 0, deadline, &bestGood, &bestAddr, &bestOff)) {
+              log("native table FOUND in heap at %p (hash offset 0x%X)", (void*)g_table, g_hashOff);
+              return true;
+            }
+            log("native table NOT found. best candidate %p: %d buckets matched at hash offset 0x%X", (void*)bestAddr, bestGood, bestOff);
+            return false;
+          }
+
+          static Handler find_handler(uint64_t hash, uintptr_t* slot = nullptr) {
+            if (!g_table) return nullptr;
+            uintptr_t reg = (uintptr_t)((const uint64_t*)g_table)[hash & 0xFF];
+            for (int guard = 0; reg && guard < 64; guard++) {
+              if (!hook::readable(reg, (size_t)g_hashOff + 64)) return nullptr;
+              for (int k = 0; k < 7; k++) {
+                if (*(const uint64_t*)(reg + g_hashOff + 8 * k) == hash) {
+                  uintptr_t sl = reg + 8 + 8 * k;
+                  if (slot) *slot = sl;
+                  return (Handler)(*(const uint64_t*)sl);
+                }
+              }
+              reg = (uintptr_t) * (const uint64_t*)reg;
+            }
+            return nullptr;
+          }
+
+          bool init() {
+            g_hash.clear();
+            g_cache.clear();
+            FILE* f = fopen("/data/zokii/natives.txt", "r");
+            if (!f) {
+              log("natives.txt missing");
+              return false;
+            }
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+              if (line[0] == '#') continue;
+              char name[128];
+              unsigned long long h = 0;
+              if (sscanf(line, "%127s %llx", name, &h) == 2) g_hash[name] = (uint64_t)h;
+            }
+            fclose(f);
+            log("loaded %zu native hashes", g_hash.size());
+            if (g_hash.empty()) return false;
+            if (g_table) return true;
+            return find_table();
+          }
+
+          uint64_t call_raw(const char* name, const uint64_t* a, int n, uint64_t* ret) {
+            if (!g_table) return 0;
+            Handler h = nullptr;
+            auto it = g_cache.find(name);
+            if (it == g_cache.end()) {
+              auto hi = g_hash.find(name);
+              if (hi != g_hash.end()) h = find_handler(hi->second);
+              g_cache[name] = h;
+              if (!h) log("native %s not found in the table", name);
+            } else {
+              h = it->second;
+            }
+            if (!h) return 0;
+
+            uint64_t args[32];
+            memset(args, 0, sizeof(args));
+            if (n > 32) n = 32;
+            if (n > 0) memcpy(args, a, (size_t)n * 8);
+
+            uint64_t rb[8] = {0};
+            Ctx c;
+            memset(&c, 0, sizeof(c));
+            c.ret = rb;
+            c.argc = (uint32_t)n;
+            c.args = args;
+            h(&c);
+            if (ret) memcpy(ret, rb, 3 * 8);
+            return rb[0];
+          }
+
+          uint64_t call_hash(uint64_t hash, const uint64_t* a, int n, uint64_t* ret) {
+            if (!g_table) return 0;
+            static std::unordered_map<uint64_t, Handler> cache;
+            Handler h = nullptr;
+            auto it = cache.find(hash);
+            if (it == cache.end()) {
+              h = find_handler(hash);
+              cache[hash] = h;
+            } else {
+              h = it->second;
+            }
+            if (!h) return 0;
+
+            uint64_t args[32];
+            memset(args, 0, sizeof(args));
+            if (n > 32) n = 32;
+            if (n > 0) memcpy(args, a, (size_t)n * 8);
+
+            uint64_t rb[8] = {0};
+            Ctx c;
+            memset(&c, 0, sizeof(c));
+            c.ret = rb;
+            c.argc = (uint32_t)n;
+            c.args = args;
+            h(&c);
+            if (ret) memcpy(ret, rb, 4 * 8);
+            return rb[0];
+          }
+
+          static Handler g_orig = nullptr;
+          static void (*g_tick)() = nullptr;
+
+          static void hooked(Ctx* c) {
+            if (g_orig) g_orig(c);
+            if (g_tick) g_tick();
+          }
+
+          bool install_tick_hook(void (*fn)()) {
+            static const struct { uint64_t hash; const char* name; } cands[] = {
+                {0xF25D331DC2627BBCULL, "IS_PLAYER_ONLINE"},
+                {0xA7A932170592B50EULL, "DOES_CAM_EXIST"},
+            };
+            for (auto& c : cands) {
+              uintptr_t slot = 0;
+              Handler hd = find_handler(c.hash, &slot);
+              if (!hd) {
+                log("hook candidate %s not in table", c.name);
+                continue;
+              }
+              g_orig = hd;
+              g_tick = fn;
+              size_t n = hook::replace_qword((uint64_t)hd, (uint64_t)&hooked, &g_orig);
+              log("hooked %s: patched %zu pointer(s), original=%p", c.name, n, (void*)g_orig);
+              if (n > 0) return true;
+              g_orig = nullptr;
+              g_tick = nullptr;
+            }
+            return false;
+          }
+
+          void rect(float cx, float cy, float w, float h, int r, int g, int b, int a) {
+            call("DRAW_RECT", cx, cy, w, h, r, g, b, a, 0);
+          }
+
+          void text(const char* s, float x, float y, float scale, int r, int g, int b, int a, bool center) {
+            call("SET_TEXT_FONT", 0);
+            call("SET_TEXT_SCALE", 0.0f, scale);
+            call("SET_TEXT_COLOUR", r, g, b, a);
+            if (center) call("SET_TEXT_CENTRE", 1);
+            call("SET_TEXT_OUTLINE");
+            call("BEGIN_TEXT_COMMAND_DISPLAY_TEXT", "STRING");
+            call("ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME", s);
+            call("END_TEXT_COMMAND_DISPLAY_TEXT", x, y, 0);
+          }
+
+          void coords(int entity, float out[3]) {
+            uint64_t a[2] = {arg(entity), arg(1)};
+            uint64_t ret[4] = {0};
+            call_raw("GET_ENTITY_COORDS", a, 2, ret);
+            for (int i = 0; i < 3; i++) memcpy(&out[i], &ret[i], 4);
+          }
+
+          }  // namespace game
+          }  // namespace zk
+          ZOKII_EOF
+
+          cat > src/input.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <string.h>
+          #include <orbis/Pad.h>
+          #include <orbis/UserService.h>
+
+          namespace zk {
+          namespace input {
+
+          static uint32_t g_down = 0, g_prev = 0, g_rep = 0;
+          static int g_handle = -1;
+          static int g_retry = 0;
+          static int g_hold[4] = {0, 0, 0, 0};
+
+          static void try_open() {
+            if (g_handle >= 0) return;
+            if ((g_retry++ % 120) != 0) return;
+            int32_t uid = 0;
+            if (sceUserServiceGetInitialUser(&uid) != 0) {
+              log("input: sceUserServiceGetInitialUser failed");
+              return;
+            }
+            int h = scePadGetHandle(uid, 0, 0);
+            if (h < 0) {
+              log("input: scePadGetHandle(user=%d) failed: 0x%X", (int)uid, (unsigned)h);
+              return;
+            }
+            g_handle = h;
+            log("input: pad handle %d for user %d", h, (int)uid);
+          }
+
+          void init() {
+            g_handle = -1;
+            g_retry = 0;
+          }
+
+          void poll() {
+            g_prev = g_down;
+            g_rep = 0;
+            try_open();
+
+            uint32_t now = 0;
+            if (g_handle >= 0) {
+              OrbisPadData d;
+              memset(&d, 0, sizeof(d));
+              if (scePadReadState(g_handle, &d) == 0 && d.connected) now = d.buttons;
+            }
+            g_down = now;
+
+            static const uint32_t dp[4] = {
+                (uint32_t)ORBIS_PAD_BUTTON_UP, (uint32_t)ORBIS_PAD_BUTTON_DOWN,
+                (uint32_t)ORBIS_PAD_BUTTON_LEFT, (uint32_t)ORBIS_PAD_BUTTON_RIGHT};
+            for (int i = 0; i < 4; i++) {
+              uint32_t b = dp[i];
+              if ((g_down & b) == b) {
+                int n = g_hold[i]++;
+                if (n == 0 || (n >= 18 && ((n - 18) % 4) == 0)) g_rep |= b;
+              } else {
+                g_hold[i] = 0;
+              }
+            }
+          }
+
+          bool held(uint32_t b) { return (g_down & b) == b; }
+          bool pressed(uint32_t b) { return (g_down & b) == b && (g_prev & b) != b; }
+          bool repeat(uint32_t b) { return (g_rep & b) != 0; }
+
+          }  // namespace input
+          }  // namespace zk
+          ZOKII_EOF
+
+          cat > src/features.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <stdlib.h>
+
+          namespace zk {
+
+          State S;
+          static State prev;
+
+          namespace features {
+
+          static uint32_t g_model = 0;
+          static int g_modelFrames = 0;
+          struct Waypoint { bool on = false; float x = 0, y = 0; int tries = 0; };
+          static Waypoint wp;
+
+          static int ped() { return game::call<int>("PLAYER_PED_ID"); }
+          static int pid() { return game::call<int>("PLAYER_ID"); }
+          static int veh() { return game::call<int>("GET_VEHICLE_PED_IS_IN", ped(), 0); }
+
+          static void give(const std::string& name, int ammo = 250) {
+            std::string w = lower(name);
+            if (w.rfind("weapon_", 0) != 0) w = "weapon_" + w;
+            game::call("GIVE_WEAPON_TO_PED", ped(), (int)joaat(w.c_str()), ammo, 0, 1);
+          }
+
+          static void teleport(float x, float y, float z) {
+            int e = veh();
+            if (!e) e = ped();
+            game::call("SET_ENTITY_COORDS_NO_OFFSET", e, x, y, z, 0, 0, 0);
+          }
+
+          static void spawn(const std::string& model) {
+            g_model = joaat(lower(model).c_str());
+            g_modelFrames = 300;
+            game::call("REQUEST_MODEL", (int)g_model);
+          }
+
+          static void tp_waypoint() {
+            if (!game::call<int>("IS_WAYPOINT_ACTIVE")) {
+              menu::toast("No waypoint set");
+              return;
+            }
+            int blip = game::call<int>("GET_FIRST_BLIP_INFO_ID", 8);
+            uint64_t a[1] = {game::arg(blip)};
+            uint64_t ret[4] = {0};
+            game::call_raw("GET_BLIP_INFO_ID_COORD", a, 1, ret);
+            memcpy(&wp.x, &ret[0], 4);
+            memcpy(&wp.y, &ret[1], 4);
+            wp.on = true;
+            wp.tries = 0;
+          }
+
+          struct Place { const char* name; float x, y, z; };
+          static const Place PLACES[] = {
+              {"airport", -1336.0f, -3044.0f, 14.0f},  {"maze", -75.0f, -818.0f, 327.0f},
+              {"chiliad", 450.0f, 5566.0f, 797.0f},    {"sandy", 1747.0f, 3273.0f, 42.0f},
+              {"michael", -813.0f, 179.0f, 73.0f},     {"pier", -1850.0f, -1230.0f, 14.0f},
+              {"sign", 711.0f, 1198.0f, 348.0f},       {"prison", 1690.0f, 2600.0f, 46.0f},
+          };
+
+          static bool tp_place(const std::string& name) {
+            std::string n = lower(name);
+            for (const Place& p : PLACES) {
+              if (n == p.name) {
+                teleport(p.x, p.y, p.z);
+                return true;
+              }
+            }
+            return false;
+          }
+
+          static void boost() {
+            int v = veh();
+            if (!v) { menu::toast("You are not in a vehicle"); return; }
+            float sp = game::call<float>("GET_ENTITY_SPEED", v);
+            game::call("SET_VEHICLE_FORWARD_SPEED", v, sp + 25.0f);
+          }
+
+          static void flip() {
+            int v = veh();
+            if (!v) { menu::toast("You are not in a vehicle"); return; }
+            game::call("SET_VEHICLE_ON_GROUND_PROPERLY", v, 5.0f);
+          }
+
+          static void max_upgrade() {
+            int v = veh();
+            if (!v) { menu::toast("You are not in a vehicle"); return; }
+            game::call("SET_VEHICLE_MOD_KIT", v, 0);
+            for (int t = 0; t < 50; t++) {
+              bool toggle = (t >= 17 && t <= 22);
+              if (toggle) {
+                if (t == 17 || t == 18 || t == 19 || t == 21 || t == 22) game::call("TOGGLE_VEHICLE_MOD", v, t, 1);
+                continue;
+              }
+              int n = game::call<int>("GET_NUM_VEHICLE_MODS", v, t);
+              if (n > 0) game::call("SET_VEHICLE_MOD", v, t, n - 1, 0);
+            }
+          }
+
+          static bool flag_arg(const std::vector<std::string>& a, bool cur) {
+            if (a.empty()) return !cur;
+            std::string v = lower(a[0]);
+            return v == "on" || v == "1" || v == "true";
+          }
+
+          bool run(const std::string& c, const std::vector<std::string>& a) {
+            if (!game::ready()) {
+              menu::toast("Game not ready (see /data/zokii/log.txt)");
+              return false;
+            }
+            if (c == "god") { S.god = flag_arg(a, S.god); return true; }
+            if (c == "neverwanted") { S.neverWanted = flag_arg(a, S.neverWanted); return true; }
+            if (c == "superjump") { S.superJump = flag_arg(a, S.superJump); return true; }
+            if (c == "fastrun") { S.fastRun = flag_arg(a, S.fastRun); return true; }
+            if (c == "fastswim") { S.fastSwim = flag_arg(a, S.fastSwim); return true; }
+            if (c == "infammo") { S.infAmmo = flag_arg(a, S.infAmmo); return true; }
+            if (c == "vehgod") { S.vehGod = flag_arg(a, S.vehGod); return true; }
+            if (c == "heal") {
+              int mx = game::call<int>("GET_ENTITY_MAX_HEALTH", ped());
+              game::call("SET_ENTITY_HEALTH", ped(), mx);
+              return true;
+            }
+            if (c == "armor") { game::call("SET_PED_ARMOUR", ped(), 100); return true; }
+            if (c == "wanted") {
+              int n = a.empty() ? 0 : atoi(a[0].c_str());
+              game::call("SET_PLAYER_WANTED_LEVEL", pid(), n, 0);
+              game::call("SET_PLAYER_WANTED_LEVEL_NOW", pid(), 0);
+              return true;
+            }
+            if (c == "give") {
+              if (a.empty()) return false;
+              give(a[0]);
+              return true;
+            }
+            if (c == "giveall") {
+              static const char* all[] = {"pistol", "microsmg", "pumpshotgun", "carbinerifle", "sniperrifle",
+                                          "grenadelauncher", "rpg", "minigun", "knife", "grenade", "stickybomb"};
+              for (const char* w : all) give(w);
+              return true;
+            }
+            if (c == "strip") { game::call("REMOVE_ALL_PED_WEAPONS", ped(), 1); return true; }
+            if (c == "spawn") {
+              if (a.empty()) return false;
+              spawn(a[0]);
+              return true;
+            }
+            if (c == "repair") {
+              int v = veh();
+              if (!v) { menu::toast("You are not in a vehicle"); return true; }
+              game::call("SET_VEHICLE_FIXED", v);
+              return true;
+            }
+            if (c == "tp") {
+              if (a.size() < 3) return false;
+              teleport((float)atof(a[0].c_str()), (float)atof(a[1].c_str()), (float)atof(a[2].c_str()));
+              return true;
+            }
+            if (c == "tpwp") { tp_waypoint(); return true; }
+            if (c == "time") {
+              if (a.size() < 2) return false;
+              game::call("SET_CLOCK_TIME", atoi(a[0].c_str()), atoi(a[1].c_str()), 0);
+              return true;
+            }
+            if (c == "weather") {
+              if (a.empty()) return false;
+              game::call("SET_WEATHER_TYPE_NOW_PERSIST", a[0].c_str());
+              return true;
+            }
+            if (c == "invisible") { S.invisible = flag_arg(a, S.invisible); return true; }
+            if (c == "noragdoll") { S.noRagdoll = flag_arg(a, S.noRagdoll); return true; }
+            if (c == "stamina") { S.infStamina = flag_arg(a, S.infStamina); return true; }
+            if (c == "explammo") { S.explAmmo = flag_arg(a, S.explAmmo); return true; }
+            if (c == "fireammo") { S.fireAmmo = flag_arg(a, S.fireAmmo); return true; }
+            if (c == "explmelee") { S.explMelee = flag_arg(a, S.explMelee); return true; }
+            if (c == "blackout") { S.blackout = flag_arg(a, S.blackout); return true; }
+            if (c == "speed") {
+              if (a.empty()) return false;
+              float s = (float)atof(a[0].c_str());
+              S.gameSpeed = s < 0.1f ? 0.1f : (s > 1.0f ? 1.0f : s);
+              return true;
+            }
+            if (c == "boost") { boost(); return true; }
+            if (c == "flip") { flip(); return true; }
+            if (c == "upgrade") { max_upgrade(); return true; }
+            if (c == "parachute") { give("parachute", 1); return true; }
+            if (c == "tpto") {
+              if (a.empty() || !tp_place(a[0])) return false;
+              return true;
+            }
+            if (c == "toast") {
+              std::string m;
+              for (auto& s : a) m += (m.empty() ? "" : " ") + s;
+              menu::toast(m);
+              return true;
+            }
+            return false;
+          }
+
+          bool run_line(const std::string& line) {
+            auto t = split(line);
+            if (t.empty()) return false;
+            std::string c = lower(t[0]);
+            t.erase(t.begin());
+            return run(c, t);
+          }
+
+          void tick() {
+            if (!game::ready()) return;
+            int p = ped(), id = pid();
+
+            if (S.god || prev.god) game::call("SET_PLAYER_INVINCIBLE", id, S.god ? 1 : 0);
+            if (S.neverWanted) {
+              game::call("SET_MAX_WANTED_LEVEL", 0);
+              game::call("SET_PLAYER_WANTED_LEVEL", id, 0, 0);
+              game::call("SET_PLAYER_WANTED_LEVEL_NOW", id, 0);
+            } else if (prev.neverWanted) {
+              game::call("SET_MAX_WANTED_LEVEL", 5);
+            }
+            if (S.superJump) game::call("SET_SUPER_JUMP_THIS_FRAME", id);
+            if (S.fastRun) game::call("SET_RUN_SPRINT_MULTIPLIER_FOR_PLAYER", id, S.runMult);
+            else if (prev.fastRun) game::call("SET_RUN_SPRINT_MULTIPLIER_FOR_PLAYER", id, 1.0f);
+            if (S.fastSwim) game::call("SET_SWIM_MULTIPLIER_FOR_PLAYER", id, 1.49f);
+            else if (prev.fastSwim) game::call("SET_SWIM_MULTIPLIER_FOR_PLAYER", id, 1.0f);
+            if (S.infAmmo || prev.infAmmo) game::call("SET_PED_INFINITE_AMMO_CLIP", p, S.infAmmo ? 1 : 0);
+            if (S.vehGod || prev.vehGod) {
+              int v = veh();
+              if (v) game::call("SET_ENTITY_INVINCIBLE", v, S.vehGod ? 1 : 0);
+            }
+            if (S.invisible || prev.invisible) game::call("SET_ENTITY_VISIBLE", p, S.invisible ? 0 : 1, 0);
+            if (S.noRagdoll || prev.noRagdoll) game::call("SET_PED_CAN_RAGDOLL", p, S.noRagdoll ? 0 : 1);
+            if (S.infStamina) game::call("RESTORE_PLAYER_STAMINA", id, 1.0f);
+            if (S.explAmmo) game::call("SET_EXPLOSIVE_AMMO_THIS_FRAME", id);
+            if (S.fireAmmo) game::call("SET_FIRE_AMMO_THIS_FRAME", id);
+            if (S.explMelee) game::call("SET_EXPLOSIVE_MELEE_THIS_FRAME", id);
+            if (S.blackout != prev.blackout) game::call("SET_ARTIFICIAL_LIGHTS_STATE", S.blackout ? 1 : 0);
+            if (S.gameSpeed != prev.gameSpeed) game::call("SET_TIME_SCALE", S.gameSpeed);
+
+            if (g_model) {
+              if (game::call<int>("HAS_MODEL_LOADED", (int)g_model)) {
+                float c[3];
+                game::coords(p, c);
+                float h = game::call<float>("GET_ENTITY_HEADING", p);
+                int v = game::call<int>("CREATE_VEHICLE", (int)g_model, c[0], c[1], c[2], h, 0, 0, 0);
+                if (v) game::call("SET_PED_INTO_VEHICLE", p, v, -1);
+                game::call("SET_MODEL_AS_NO_LONGER_NEEDED", (int)g_model);
+                g_model = 0;
+              } else if (--g_modelFrames <= 0) {
+                menu::toast("Vehicle model failed to load");
+                g_model = 0;
+              }
+            }
+
+            if (wp.on) {
+              uint64_t gz = 0;
+              int ok = game::call<int>("GET_GROUND_Z_FOR_3D_COORD", wp.x, wp.y, 1000.0f, &gz, 0, 0);
+              if (ok) {
+                float z;
+                memcpy(&z, &gz, 4);
+                teleport(wp.x, wp.y, z + 1.0f);
+                wp.on = false;
+              } else if (++wp.tries > 180) {
+                menu::toast("Could not find ground at waypoint");
+                wp.on = false;
+              } else {
+                teleport(wp.x, wp.y, 700.0f);
+              }
+            }
+
+            prev = S;
+          }
+
+          }  // namespace features
+          }  // namespace zk
+          ZOKII_EOF
+
+          cat > src/zk_cscripts.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <string.h>
+          #include <stdint.h>
+          #include <vector>
+          #include "cs_registry.inc"
+
+          extern "C" {
+
+          void* invoke_native(uint64_t hash, const uint64_t* args, int argc) {
+            static uint64_t ret[4];
+            memset(ret, 0, sizeof(ret));
+            zk::game::call_hash(hash, args, argc, ret);
+            return ret;
+          }
+
+          uint64_t FloatToU64(float f) {
+            uint64_t r = 0;
+            memcpy(&r, &f, 4);
+            return r;
+          }
+
+          void xprint_text(const char* str, int ms) {
+            zk::menu::toast(str, ms / 16 + 1);
+          }
+
+          }  // extern "C"
+
+          namespace zk {
+          namespace cmods {
+
+          static std::vector<bool> g_active;
+
+          static void ensure_state() {
+            if (g_active.size() != kCScriptCount) {
+              g_active.assign(kCScriptCount, false);
+            }
+          }
+
+          size_t count() { return kCScriptCount; }
+
+          const char* name(size_t idx) {
+            if (idx >= kCScriptCount) return "";
+            return kCScriptNames[idx];
+          }
+
+          bool enabled(size_t idx) {
+            ensure_state();
+            if (idx >= g_active.size()) return false;
+            return g_active[idx];
+          }
+
+          void toggle(size_t idx) {
+            ensure_state();
+            if (idx >= g_active.size()) return;
+            g_active[idx] = !g_active[idx];
+          }
+
+          void run_once(size_t idx) {
+            if (idx >= kCScriptCount || !kCScripts[idx]) return;
+            kCScripts[idx]();
+          }
+
+          void tick() {
+            ensure_state();
+            for (size_t i = 0; i < kCScriptCount; i++) {
+              if (g_active[i] && kCScripts[i]) {
+                kCScripts[i]();
+              }
+            }
+          }
+
+          }  // namespace cmods
+          }  // namespace zk
+
+          void zk_cscripts_tick() {
+            zk::cmods::tick();
+          }
+          ZOKII_EOF
+
+          cat > src/zscript.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <dirent.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <algorithm>
+
+          namespace zk {
+          namespace zscript {
+
+          struct Loop {
+            size_t start;
+            int left;
+          };
+
+          static std::vector<std::string> g_lines;
+          static std::vector<Loop> g_loops;
+          static size_t g_pc = 0;
+          static int g_wait = 0;
+          static bool g_run = false;
+          static int g_skipped = 0;
+
+          bool running() { return g_run; }
+
+          void stop() {
+            g_run = false;
+            g_loops.clear();
+          }
+
+          bool run_file(const std::string& path) {
+            FILE* f = fopen(path.c_str(), "r");
+            if (!f) return false;
+            std::vector<uint8_t> data;
+            uint8_t chunk[1024];
+            size_t got = 0;
+            while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0)
+              data.insert(data.end(), chunk, chunk + got);
+            fclose(f);
+
+            g_lines.clear();
+            std::string decoded(data.begin(), data.end());
+            size_t pos = 0;
+            while (pos < decoded.size()) {
+              size_t end = decoded.find('\n', pos);
+              std::string line = decoded.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+              if (g_lines.empty() && line.size() >= 3 &&
+                  (uint8_t)line[0] == 0xEF && (uint8_t)line[1] == 0xBB && (uint8_t)line[2] == 0xBF)
+                line = line.substr(3);
+              size_t c = line.find('#');
+              if (c != std::string::npos) line = line.substr(0, c);
+              c = line.find("//");
+              if (c != std::string::npos) line = line.substr(0, c);
+              g_lines.push_back(line);
+              if (end == std::string::npos) break;
+              pos = end + 1;
+            }
+            g_pc = 0;
+            g_wait = 0;
+            g_loops.clear();
+            g_skipped = 0;
+            g_run = true;
+            return true;
+          }
+
+          void tick(int dtMs) {
+            if (!g_run) return;
+            if (g_wait > 0) {
+              g_wait -= dtMs;
+              if (g_wait > 0) return;
+            }
+            int budget = 200;
+            while (g_run && g_pc < g_lines.size() && budget-- > 0) {
+              size_t lineNo = g_pc + 1;
+              auto t = split(g_lines[g_pc++]);
+              if (t.empty()) continue;
+              std::string cmd = lower(t[0]);
+              std::vector<std::string> args(t.begin() + 1, t.end());
+
+              if (cmd == "wait") {
+                g_wait = args.empty() ? 0 : atoi(args[0].c_str());
+                if (g_wait > 0) return;
+                continue;
+              }
+              if (cmd == "repeat" || cmd == "loop") {
+                int n = (cmd == "loop") ? -1 : (args.empty() ? 1 : atoi(args[0].c_str()));
+                g_loops.push_back({g_pc, n});
+                continue;
+              }
+              if (cmd == "end") {
+                if (g_loops.empty()) continue;
+                Loop& l = g_loops.back();
+                if (l.left < 0 || --l.left > 0)
+                  g_pc = l.start;
+                else
+                  g_loops.pop_back();
+                continue;
+              }
+              if (cmd == "stop") {
+                stop();
+                return;
+              }
+              if (!features::run(cmd, args)) {
+                g_skipped++;
+                log("zscript: skipped line %d: %s", (int)lineNo, cmd.c_str());
+                continue;
+              }
+            }
+            if (g_pc >= g_lines.size()) {
+              g_run = false;
+              if (g_skipped > 0)
+                menu::toast("Script finished (" + std::to_string(g_skipped) + " lines skipped, see log)");
+              else
+                menu::toast("Script finished");
+            }
+          }
+
+          std::vector<std::string> list() {
+            std::vector<std::string> out;
+            DIR* d = opendir("/data/zokii/scripts");
+            if (!d) return out;
+            while (dirent* e = readdir(d)) {
+              std::string n = e->d_name;
+              if (n.empty() || n[0] == '.') continue;
+              if (e->d_type == DT_DIR) continue;
+              out.push_back(n);
+            }
+            closedir(d);
+            std::sort(out.begin(), out.end());
+            return out;
+          }
+
+          }  // namespace zscript
+          }  // namespace zk
+          ZOKII_EOF
+
+          cat > src/installer.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <sys/stat.h>
+
+          namespace zk {
+          namespace installer {
+
+          static void ensure_dir(const char* path) {
+            mkdir(path, 0777);
+          }
+
+          static bool copy_file_raw(const char* src, const char* dst) {
+            FILE* in = fopen(src, "rb");
+            if (!in) return false;
+            FILE* out = fopen(dst, "wb");
+            if (!out) {
+              fclose(in);
+              return false;
+            }
+            uint8_t buf[4096];
+            size_t n = 0;
+            while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+              fwrite(buf, 1, n, out);
+            }
+            fclose(in);
+            fclose(out);
+            return true;
+          }
+
+          static bool file_exists(const char* p) {
+            FILE* f = fopen(p, "rb");
+            if (!f) return false;
+            fclose(f);
+            return true;
+          }
+
+          std::string credits_text() {
+            return "Made by Zokii";
+          }
+
+          bool install_menu_and_plugin(std::string* status_out) {
+            ensure_dir("/data");
+            ensure_dir("/data/zokii");
+            ensure_dir("/data/zokii/menu");
+            ensure_dir("/data/zokii/scripts");
+
+            bool menu_ok = copy_file_raw("/data/zokii/natives.txt", "/data/zokii/menu/natives.txt");
+            bool prx_ok = file_exists("/data/GoldHEN/plugins/zokii_menu.prx");
+
+            if (status_out) {
+              if (menu_ok && prx_ok) {
+                *status_out = "Plugin + natives are installed";
+              } else if (!prx_ok) {
+                *status_out = "Plugin missing: run the Zokii Menu app from the home screen";
+              } else {
+                *status_out = "natives.txt missing in /data/zokii";
+              }
+            }
+            log("installer: menu_ok=%d prx_ok=%d", menu_ok, prx_ok);
+            return menu_ok && prx_ok;
+          }
+
+
+          }  // namespace installer
+          }  // namespace zk
+          ZOKII_EOF
+
+          cat > src/menu.cpp <<'ZOKII_EOF'
+          #include "zk.h"
+          #include <stdio.h>
+          #include <algorithm>
+
+          #include <orbis/Pad.h>
+
+          namespace zk {
+          namespace menu {
+
+          enum Type { T_TOGGLE, T_ACTION, T_RANGE, T_SUB };
+
+          struct Item {
+            std::string label;
+            Type type = T_ACTION;
+            bool* flag = nullptr;
+            float *num = nullptr;
+            float lo = 0, hi = 0, step = 0;
+            std::function<void()> act;
+            int sub = -1;
+          };
+
+          struct Page {
+            std::string title;
+            std::vector<Item> items;
+            int cursor = 0, scroll = 0;
+          };
+
+          enum { PG_MAIN, PG_SELF, PG_WEAP, PG_VEH, PG_WORLD, PG_TELE, PG_SCRIPTS, PG_INFO, PG_COUNT };
+
+          static std::vector<Page> P;
+          static std::vector<int> stk;
+          static bool g_open = false;
+          static std::string g_toast;
+          static int g_toastFrames = 0;
+
+          void toast(const std::string& msg, int frames) {
+            g_toast = msg;
+            g_toastFrames = frames;
+          }
+
+          static Item tgl(const char* l, bool* f) {
+            Item i; i.label = l; i.type = T_TOGGLE; i.flag = f; return i;
+          }
+          static Item act(const std::string& l, std::function<void()> fn) {
+            Item i; i.label = l; i.type = T_ACTION; i.act = fn; return i;
+          }
+          static Item rng(const char* l, float* v, float lo, float hi, float st) {
+            Item i; i.label = l; i.type = T_RANGE; i.num = v; i.lo = lo; i.hi = hi; i.step = st; return i;
+          }
+          static Item sub(const char* l, int pg) {
+            Item i; i.label = l; i.type = T_SUB; i.sub = pg; return i;
+          }
+          static Item cmd(const char* label, const char* line) {
+            std::string s = line;
+            return act(label, [s] { features::run_line(s); });
+          }
+
+          static void rebuild_scripts() {
+            Page& pg = P[PG_SCRIPTS];
+            pg.items.clear();
+            pg.cursor = pg.scroll = 0;
+
+            size_t cmCount = cmods::count();
+            for (size_t i = 0; i < cmCount; i++) {
+              std::string lbl = std::string("[C Script] ") + cmods::name(i) + (cmods::enabled(i) ? " [ON]" : " [OFF]");
+              pg.items.push_back(act(lbl, [i] {
+                cmods::toggle(i);
+                toast(std::string(cmods::name(i)) + (cmods::enabled(i) ? " enabled" : " disabled"));
+                rebuild_scripts();
+              }));
+            }
+
+            pg.items.push_back(act("Stop running script", [] {
+              zscript::stop();
+              toast("Script stopped");
+            }));
+
+            auto files = zscript::list();
+            for (auto& n : files) {
+              std::string path = "/data/zokii/scripts/" + n;
+              pg.items.push_back(act(n, [path, n] {
+                if (zscript::run_file(path))
+                  toast("Running " + n);
+                else
+                  toast("Cannot open " + n);
+              }));
+            }
+
+            if (cmCount == 0 && files.empty()) {
+              pg.items.push_back(act("(no C/C++ scripts registered)", [] {}));
+            }
+          }
+
+          void init() {
+            P.assign(PG_COUNT, Page());
+            P[PG_MAIN].title = "Zokii Menu 1.0";
+            P[PG_MAIN].items = {
+                act("Install Menu & PRX", [] {
+                  std::string st;
+                  installer::install_menu_and_plugin(&st);
+                  toast(st);
+                }),
+                sub("Informations", PG_INFO),
+                sub("Self", PG_SELF), sub("Weapons", PG_WEAP), sub("Vehicle", PG_VEH),
+                sub("World", PG_WORLD), sub("Teleport", PG_TELE), sub("Scripts", PG_SCRIPTS)
+            };
+
+            P[PG_INFO].title = "Informations";
+            P[PG_INFO].items = {
+                act(installer::credits_text(), [] {
+                  toast(installer::credits_text());
+                }),
+                act("Target: /data & /data/GoldHEN/plugins", [] {
+                  toast("/data & /data/GoldHEN/plugins");
+                })
+            };
+
+            P[PG_SELF].title = "Self";
+            P[PG_SELF].items = {
+                tgl("God Mode", &S.god), tgl("Never Wanted", &S.neverWanted), tgl("Super Jump", &S.superJump),
+                tgl("Fast Run", &S.fastRun), rng("Run Speed", &S.runMult, 1.0f, 1.49f, 0.03f),
+                tgl("Fast Swim", &S.fastSwim), cmd("Heal", "heal"), cmd("Full Armor", "armor"),
+                cmd("Clear Wanted Level", "wanted 0"), tgl("Infinite Stamina", &S.infStamina),
+                tgl("No Ragdoll", &S.noRagdoll), tgl("Invisible", &S.invisible),
+                rng("Game Speed", &S.gameSpeed, 0.1f, 1.0f, 0.1f), cmd("Give Parachute", "parachute")
+            };
+
+            P[PG_WEAP].title = "Weapons";
+            P[PG_WEAP].items = {
+                cmd("Give All Weapons", "giveall"), cmd("Remove All Weapons", "strip"),
+                tgl("Infinite Ammo", &S.infAmmo), cmd("Pistol", "give pistol"), cmd("Micro SMG", "give microsmg"),
+                cmd("Pump Shotgun", "give pumpshotgun"), cmd("Carbine Rifle", "give carbinerifle"),
+                cmd("Sniper Rifle", "give sniperrifle"), cmd("Grenade Launcher", "give grenadelauncher"),
+                cmd("RPG", "give rpg"), cmd("Minigun", "give minigun"), tgl("Explosive Ammo", &S.explAmmo),
+                tgl("Fire Ammo", &S.fireAmmo), tgl("Explosive Melee", &S.explMelee)
+            };
+
+            P[PG_VEH].title = "Vehicle";
+            P[PG_VEH].items = {
+                cmd("Spawn Adder", "spawn adder"), cmd("Spawn Zentorno", "spawn zentorno"),
+                cmd("Spawn Buzzard", "spawn buzzard"), cmd("Spawn Hydra", "spawn hydra"),
+                cmd("Repair Vehicle", "repair"), tgl("Vehicle God Mode", &S.vehGod),
+                cmd("Speed Boost", "boost"), cmd("Flip Upright", "flip"), cmd("Max Upgrade", "upgrade"),
+                cmd("Spawn Rhino (tank)", "spawn rhino"), cmd("Spawn Deluxo", "spawn deluxo"),
+                cmd("Spawn Oppressor Mk2", "spawn oppressor2"), cmd("Spawn Kuruma", "spawn kuruma"),
+                cmd("Spawn Bati (bike)", "spawn bati")
+            };
+
+            P[PG_WORLD].title = "World";
+            P[PG_WORLD].items = {
+                cmd("Teleport To Waypoint", "tpwp"), cmd("Time: Morning", "time 8 0"),
+                cmd("Time: Noon", "time 12 0"), cmd("Time: Night", "time 0 0"),
+                cmd("Weather: Clear", "weather CLEAR"), cmd("Weather: Extra Sunny", "weather EXTRASUNNY"),
+                cmd("Weather: Rain", "weather RAIN"), cmd("Weather: Thunder", "weather THUNDER"),
+                cmd("Weather: Foggy", "weather FOGGY"), cmd("Weather: Snow", "weather XMAS"),
+                tgl("Blackout", &S.blackout)
+            };
+
+            P[PG_TELE].title = "Teleport";
+            P[PG_TELE].items = {
+                cmd("Waypoint", "tpwp"), cmd("Los Santos Airport", "tpto airport"),
+                cmd("Maze Bank Roof", "tpto maze"), cmd("Mount Chiliad", "tpto chiliad"),
+                cmd("Sandy Shores Airfield", "tpto sandy"), cmd("Michael's House", "tpto michael"),
+                cmd("Del Perro Pier", "tpto pier"), cmd("Vinewood Sign", "tpto sign"),
+                cmd("Bolingbroke Prison", "tpto prison")
+            };
+
+            P[PG_SCRIPTS].title = "Scripts";
+            rebuild_scripts();
+          }
+
+          void update() {
+            using namespace input;
+            if (held(ORBIS_PAD_BUTTON_R2) && pressed(ORBIS_PAD_BUTTON_SQUARE)) {
+              g_open = !g_open;
+              if (g_open) {
+                stk.clear();
+                stk.push_back(PG_MAIN);
+              }
+            }
+            if (g_toastFrames > 0) g_toastFrames--;
+            if (!g_open || P.empty()) return;
+
+            game::call("DISABLE_ALL_CONTROL_ACTIONS", 0);
+
+            Page& pg = P[stk.back()];
+            int n = (int)pg.items.size();
+            if (n == 0) return;
+            if (repeat(ORBIS_PAD_BUTTON_UP)) pg.cursor = (pg.cursor + n - 1) % n;
+            if (repeat(ORBIS_PAD_BUTTON_DOWN)) pg.cursor = (pg.cursor + 1) % n;
+
+            Item& it = pg.items[pg.cursor];
+            if (it.type == T_RANGE) {
+              if (repeat(ORBIS_PAD_BUTTON_LEFT)) *it.num = std::max(it.lo, *it.num - it.step);
+              if (repeat(ORBIS_PAD_BUTTON_RIGHT)) *it.num = std::min(it.hi, *it.num + it.step);
+            }
+
+            if (pressed(ORBIS_PAD_BUTTON_CROSS)) {
+              if (it.type == T_TOGGLE) {
+                *it.flag = !*it.flag;
+              } else if (it.type == T_ACTION) {
+                if (it.act) it.act();
+              } else if (it.type == T_SUB) {
+                if (it.sub == PG_SCRIPTS) rebuild_scripts();
+                stk.push_back(it.sub);
+              }
+            }
+            if (pressed(ORBIS_PAD_BUTTON_CIRCLE)) {
+              if (stk.size() > 1)
+                stk.pop_back();
+              else
+                g_open = false;
+            }
+          }
+
+          void draw() {
+            if (g_toastFrames > 0) {
+              game::rect(0.5f, 0.93f, 0.40f, 0.045f, 0, 0, 0, 210);
+              game::text(g_toast.c_str(), 0.5f, 0.915f, 0.38f, 255, 255, 255, 255, true);
+            }
+            if (!g_open || P.empty()) return;
+
+            const float cx = 0.82f, w = 0.30f, left = cx - w / 2, right = cx + w / 2;
+            const float top = 0.10f, titleH = 0.045f, rowH = 0.036f;
+            const int VIS = 10;
+
+            Page& pg = P[stk.back()];
+            int n = (int)pg.items.size();
+            if (pg.cursor < pg.scroll) pg.scroll = pg.cursor;
+            if (pg.cursor >= pg.scroll + VIS) pg.scroll = pg.cursor - VIS + 1;
+            int rows = std::min(VIS, n);
+            float bodyH = rows * rowH;
+
+            game::rect(cx, top + titleH / 2, w, titleH, 10, 10, 10, 245);
+            game::rect(cx, top + titleH, w, 0.003f, 255, 255, 255, 220);
+            game::text(pg.title.c_str(), cx, top + 0.008f, 0.45f, 255, 255, 255, 255, true);
+
+            float bodyTop = top + titleH + 0.003f;
+            game::rect(cx, bodyTop + bodyH / 2, w, bodyH, 0, 0, 0, 200);
+
+            char buf[48];
+            for (int r = 0; r < rows; r++) {
+              int idx = pg.scroll + r;
+              if (idx >= n) break;
+              Item& it = pg.items[idx];
+              float y = bodyTop + r * rowH + rowH / 2;
+              bool sel = (idx == pg.cursor);
+              if (sel) game::rect(cx, y, w, rowH, 255, 255, 255, 55);
+              int c = sel ? 255 : 185;
+              game::text(it.label.c_str(), left + 0.008f, y - 0.0135f, 0.36f, c, c, c, 255);
+
+              if (it.type == T_TOGGLE) {
+                bool on = *it.flag;
+                game::text(on ? "ON" : "OFF", right - 0.037f, y - 0.0135f, 0.36f, on ? 90 : 220, on ? 230 : 80, on ? 110 : 80, 255);
+              } else if (it.type == T_RANGE) {
+                snprintf(buf, sizeof(buf), "< %.2f >", *it.num);
+                game::text(buf, right - 0.065f, y - 0.0135f, 0.36f, c, c, c, 255);
+              } else if (it.type == T_SUB) {
+                game::text(">", right - 0.018f, y - 0.0135f, 0.36f, c, c, c, 255);
+              }
+            }
+
+            float fy = bodyTop + bodyH + 0.016f;
+            game::rect(cx, fy, w, 0.032f, 0, 0, 0, 225);
+            game::text("Made by Zokii", cx, fy - 0.011f, 0.30f, 170, 170, 170, 255, true);
+            snprintf(buf, sizeof(buf), "%d/%d", pg.cursor + 1, n);
+            game::text(buf, right - 0.035f, fy - 0.011f, 0.30f, 170, 170, 170, 255);
+          }
+
+          }  // namespace menu
+          }  // namespace zk
+          ZOKII_EOF
+
+          cat > src/main.cpp <<'ZOKII_EOF'
+          #include <stdint.h>
+          #include <stddef.h>
+          #include "zk.h"
+
+          typedef int32_t s32;
+          typedef int64_t s64;
+          #define attr_public __attribute__((visibility("default")))
+          #define attr_module_hidden __attribute__((weak)) __attribute__((visibility("hidden")))
+
+          extern "C" {
+          uint64_t zk_ProcessTime(void) __attribute__((weak)) __asm__("sceKernelGetProcessTime");
+          unsigned int zk_Sleep(unsigned int sec) __attribute__((weak)) __asm__("sceKernelSleep");
+          int zk_PthreadCreate(void** thread, const void* attr, void* (*entry)(void*), void* arg, const char* name) __attribute__((weak)) __asm__("scePthreadCreate");
+          }
+
+          #define APP_NAME "Zokii Menu"
+          #define APP_DESC "GTA V 1.00 PKG Mod Menu (R2 + Square)"
+          #define APP_AUTH "Zokii"
+          #define APP_VER 0x100
+
+          attr_public const char* g_appName = APP_NAME;
+          attr_public const char* g_appDesc = APP_DESC;
+          attr_public const char* g_appAuth = APP_AUTH;
+          attr_public uint32_t g_appVersion = APP_VER;
+
+          void zk_cscripts_tick();
+
+          static uint64_t now_us() {
+            return zk_ProcessTime ? zk_ProcessTime() : 0;
+          }
+
+          static void tick_gate() {
+            static uint64_t last = 0;
+            static bool busy = false;
+            if (busy) return;
+            uint64_t now = now_us();
+            if (last && now && (now - last < 8000)) return;
+            int dt = (last && now) ? (int)((now - last) / 1000) : 16;
+            if (now) last = now;
+            if (dt > 250) dt = 250;
+
+            busy = true;
+            zk::input::poll();
+            zk::menu::update();
+            zk::menu::draw();
+            zk::features::tick();
+            zk::zscript::tick(dt);
+            zk_cscripts_tick();
+            busy = false;
+          }
+
+          static void* init_thread(void*) {
+            zk::log("==== Zokii Menu 1.0 PKG starting ====");
+            if (zk_Sleep) zk_Sleep(10);
+
+            bool ok = false;
+            for (int attempt = 1; attempt <= 6 && !ok; attempt++) {
+              zk::log("attempt %d", attempt);
+              if (!zk::hook::init_module()) {
+                zk::log("init_module failed");
+              } else if (zk::game::init()) {
+                ok = true;
+                break;
+              }
+              if (zk_Sleep) zk_Sleep(8);
+            }
+            if (!ok) {
+              zk::log("giving up: native table not found");
+              return nullptr;
+            }
+
+            zk::input::init();
+            zk::menu::init();
+            if (!zk::game::install_tick_hook(tick_gate)) {
+              zk::log("could not install the per-frame hook");
+              return nullptr;
+            }
+            zk::log("READY. Menu: R2 + Square");
+            return nullptr;
+          }
+
+          // ---- Startup glue. We do NOT link crtlib.o: it defines its own module_start, so ours would never run.
+          __asm__(
+          ".intel_syntax noprefix \n"
+          ".align 0x8 \n"
+          ".section \".data.sce_module_param\" \n"
+          "_sceProcessParam: \n"
+          "	.quad 	0x18 \n"
+          "	.quad   0x13C13F4BF \n"
+          "	.quad 	0x1000051 \n"
+          ".att_syntax prefix \n"
+          );
+
+          extern "C" {
+          __attribute__((weak, visibility("hidden"))) void* __dso_handle = nullptr;
+          __attribute__((weak)) int32_t _init() { return 0; }
+          __attribute__((weak)) int32_t _fini() { return 0; }
+          // defined by the patched linker script (build/link_zk.x)
+          extern void (*__zk_init_start[])(void) __attribute__((weak, visibility("hidden")));
+          extern void (*__zk_init_end[])(void) __attribute__((weak, visibility("hidden")));
+          }
+
+          extern "C" s32 __attribute__((visibility("hidden"))) module_start(s64 argc, const void* args) {
+            (void)argc;
+            (void)args;
+            // run C++ static constructors (menu pages, maps, strings...)
+            uintptr_t a = (uintptr_t)__zk_init_start, b = (uintptr_t)__zk_init_end;
+            if (a && b && a < b) {
+              for (void (**f)(void) = __zk_init_start; f != __zk_init_end; f++)
+                if (*f) (*f)();
+            }
+            if (zk_PthreadCreate) {
+              void* th = nullptr;
+              zk_PthreadCreate(&th, nullptr, init_thread, nullptr, "zokii_init");
+            } else {
+              init_thread(nullptr);
+            }
+            return 0;
+          }
+
+          extern "C" s32 __attribute__((visibility("hidden"))) module_stop(s64 argc, const void* args) {
+            (void)argc;
+            (void)args;
+            return 0;
+          }
+          ZOKII_EOF
+
+          cat > data/natives.txt <<'ZOKII_EOF'
+          PLAYER_PED_ID 0xD80958FC74E988A6
+          PLAYER_ID 0x4F8644AF03D0E0D6
+          SET_PLAYER_INVINCIBLE 0x239528EACDC3E7DE
+          SET_PLAYER_WANTED_LEVEL 0x39FF19C64EF7DA5B
+          SET_PLAYER_WANTED_LEVEL_NOW 0xE0A7D1E497FFCD6F
+          SET_MAX_WANTED_LEVEL 0xAA5F02DB48D704B9
+          SET_ENTITY_HEALTH 0x6B76DC1F3AE6E6A3
+          GET_ENTITY_MAX_HEALTH 0x15D757606D170C3C
+          SET_PED_ARMOUR 0xCEA04D83135264CC
+          SET_SUPER_JUMP_THIS_FRAME 0x57FFF03E423A4C0B
+          SET_RUN_SPRINT_MULTIPLIER_FOR_PLAYER 0x6DB47AA77FD94E09
+          SET_SWIM_MULTIPLIER_FOR_PLAYER 0xA91C6F0FF7D16A13
+          GIVE_WEAPON_TO_PED 0xBF0FD6E56C964FCB
+          REMOVE_ALL_PED_WEAPONS 0xF25DF915FA38C5F3
+          SET_PED_INFINITE_AMMO_CLIP 0x183DADC6AA953186
+          REQUEST_MODEL 0x963D27A58DF860AC
+          HAS_MODEL_LOADED 0x98A4EB5D89A0C952
+          SET_MODEL_AS_NO_LONGER_NEEDED 0xE532F5D78798DAAB
+          CREATE_VEHICLE 0xAF35D0D2583051B0
+          SET_PED_INTO_VEHICLE 0xF75B0D629E1C063D
+          SET_VEHICLE_FIXED 0x115722B1B9C14C1C
+          GET_VEHICLE_PED_IS_IN 0x9A9112A0FE9A4713
+          SET_ENTITY_INVINCIBLE 0x3882114BDE571AD4
+          GET_ENTITY_COORDS 0x3FEF770D40960D5A
+          GET_ENTITY_HEADING 0xE83D4F9BA2A38914
+          SET_ENTITY_COORDS_NO_OFFSET 0x239A3351AC1DA385
+          IS_WAYPOINT_ACTIVE 0x1DD1F58F493F1DA5
+          GET_FIRST_BLIP_INFO_ID 0x1BEDE233E6CD2A1F
+          GET_BLIP_INFO_ID_COORD 0xFA7C7F0AADF25D09
+          GET_GROUND_Z_FOR_3D_COORD 0xC906A7DAB05C8D2B
+          SET_CLOCK_TIME 0x47C3B5848C3E45D8
+          SET_WEATHER_TYPE_NOW_PERSIST 0xED712CA327900C8A
+          DISABLE_ALL_CONTROL_ACTIONS 0x5F4B6931816E599B
+          DRAW_RECT 0x3A618A217E5154F0
+          SET_TEXT_FONT 0x66E0276CC5F6B9DA
+          SET_TEXT_SCALE 0x07C837F9A01C34C9
+          SET_TEXT_COLOUR 0xBE6B23FFA53FB442
+          SET_TEXT_CENTRE 0xC02F4DBFB51D988B
+          SET_TEXT_OUTLINE 0x2513DFB0FB8400FE
+          BEGIN_TEXT_COMMAND_DISPLAY_TEXT 0x25FBB336DF1804CB
+          ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME 0x6C188BE134E074AA
+          END_TEXT_COMMAND_DISPLAY_TEXT 0xCD015E5BB0D96A57
+          RESTORE_PLAYER_STAMINA 0xA352C1B864CAFD33
+          SET_ENTITY_VISIBLE 0xEA1C610A04DB6BBB
+          SET_PED_CAN_RAGDOLL 0xB128377056A54E2A
+          SET_TIME_SCALE 0x1D408577D440E81E
+          SET_EXPLOSIVE_MELEE_THIS_FRAME 0xFF1BED81BFDC0FE0
+          SET_FIRE_AMMO_THIS_FRAME 0x11879CDD803D30F4
+          SET_EXPLOSIVE_AMMO_THIS_FRAME 0xA66C71C98D5F2CFB
+          GET_ENTITY_SPEED 0xD5037BA82E12416F
+          SET_VEHICLE_FORWARD_SPEED 0xAB54A438726D25D5
+          SET_VEHICLE_ON_GROUND_PROPERLY 0x49733E92263139D1
+          SET_VEHICLE_MOD_KIT 0x1F2AA07F00B3217A
+          GET_NUM_VEHICLE_MODS 0xE38E9162A2500646
+          SET_VEHICLE_MOD 0x6AF0636DDEDCB6DD
+          TOGGLE_VEHICLE_MOD 0x2A1F4F37F95BAD08
+          SET_ARTIFICIAL_LIGHTS_STATE 0x1268615ACE24D504
+          ZOKII_EOF
+
+      - name: Restore bundled Zuki Cartel and optional scripts
+        shell: bash
+        env:
+          EXTRA_SCRIPTS_ZIP_URL: ${{ inputs.scripts_zip_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p scripts_c/Zuki_Cartel scripts_cpp
+
+          if [ ! -f scripts_c/Zuki_Cartel/menu.c ]; then
+            cat > scripts_c/Zuki_Cartel/script_api.h <<'ZOKII_EOF'
+          #pragma once
+          #include <stdint.h>
+          #include "shim.h"
+          ZOKII_EOF
+            cat > scripts_c/Zuki_Cartel/types.h <<'ZOKII_EOF'
+          #pragma once
+          #include <stdint.h>
+          typedef int Ped;
+          typedef int Player;
+          typedef int Vehicle;
+          typedef int Entity;
+          typedef uint32_t Hash;
+          typedef struct { float x, y, z; } Vector3;
+          ZOKII_EOF
+            cat > scripts_c/Zuki_Cartel/enums.h <<'ZOKII_EOF'
+          #pragma once
+          ZOKII_EOF
+            cat > scripts_c/Zuki_Cartel/vars.h <<'ZOKII_EOF'
+          #pragma once
+          ZOKII_EOF
+            cat > scripts_c/Zuki_Cartel/functions.h <<'ZOKII_EOF'
+          #pragma once
+          ZOKII_EOF
+            cat > scripts_c/Zuki_Cartel/invoker.h <<'ZOKII_EOF'
+          #pragma once
+          #include <stdint.h>
+          #include "shim.h"
+          static inline uint64_t zk_invoke_u64(uint64_t hash, int argc, ...) {
+            uint64_t args[16] = {0};
+            __builtin_va_list ap;
+            __builtin_va_start(ap, argc);
+            for (int i = 0; i < argc && i < 16; i++) args[i] = __builtin_va_arg(ap, uint64_t);
+            __builtin_va_end(ap);
+            uint64_t* r = (uint64_t*)invoke_native(hash, args, argc);
+            return r ? r[0] : 0;
+          }
+          ZOKII_EOF
+            cat > scripts_c/Zuki_Cartel/natives.h <<'ZOKII_EOF'
+          #pragma once
+          #include <stdint.h>
+          #include "invoker.h"
+          static inline int ZK_PLAYER_PED_ID(void) {
+            return (int)zk_invoke_u64(0xD80958FC74E988A6ULL, 0);
+          }
+          ZOKII_EOF
+            cat > scripts_c/Zuki_Cartel/menu.c <<'ZOKII_EOF'
+          #include "script_api.h"
+          #include "types.h"
+          #include "enums.h"
+          #include "vars.h"
+          #include "functions.h"
+          #include "natives.h"
+
+          void zuki_cartel_entry(void) {
+            (void)ZK_PLAYER_PED_ID();
+          }
+          ZOKII_EOF
+          fi
+
+          if [ -n "$EXTRA_SCRIPTS_ZIP_URL" ]; then
+            curl -fsSL "$EXTRA_SCRIPTS_ZIP_URL" -o "$RUNNER_TEMP/extra_scripts.zip"
+            unzip -qo "$RUNNER_TEMP/extra_scripts.zip" -d "$RUNNER_TEMP/extra_scripts_unpacked"
+            find "$RUNNER_TEMP/extra_scripts_unpacked" -type f -name "*.c" -exec cp -f {} scripts_c/ \;
+            find "$RUNNER_TEMP/extra_scripts_unpacked" -type f -name "*.cpp" -exec cp -f {} scripts_cpp/ \;
+            find "$RUNNER_TEMP/extra_scripts_unpacked" -type f -name "*.h" -exec cp -f {} c_sdk/ \;
+          fi
+
+      - name: Auto-discover and register all C/C++ scripts without format conversion
+        run: |
+          set -euo pipefail
+          rm -f src/zk_script_*.cpp src/cs_registry.inc
+          python3 - <<'PY'
+          import os, re, hashlib, subprocess
+
+          roots = ["scripts_c", "scripts_cpp"]
+          entries = []
+
+          func_hdr_re = re.compile(r'(?m)^([ \t]*(?:static[ \t]+)?(?:void|int|uint32_t|uint64_t)[ \t]+)([A-Za-z_][A-Za-z0-9_]*)([ \t]*\([ \t]*(?:void)?[ \t]*\)[ \t]*\{)')
+
+          for root in roots:
+              if not os.path.isdir(root):
+                  continue
+              for dirpath, _, filenames in os.walk(root):
+                  for fn in sorted(filenames):
+                      ext = os.path.splitext(fn)[1].lower()
+                      if ext not in (".c", ".cpp"):
+                          continue
+                      full = os.path.join(dirpath, fn)
+                      with open(full, "r", encoding="utf-8", errors="ignore") as f:
+                          src = f.read()
+
+                      rel_id = hashlib.md5(full.encode("utf-8")).hexdigest()[:8]
+                      sym = f"zk_script_{re.sub(r'[^A-Za-z0-9_]', '_', os.path.splitext(fn)[0])}_{rel_id}"
+
+                      matches = list(func_hdr_re.finditer(src))
+                      entry_idx = -1
+                      for idx, m in enumerate(matches):
+                          if m.group(2) in ("main", "script_main", "entry", "menu_main", "zuki_cartel_entry"):
+                              entry_idx = idx
+                              break
+                      if entry_idx == -1 and matches:
+                          entry_idx = len(matches) - 1
+
+                      if entry_idx != -1:
+                          m = matches[entry_idx]
+                          start, end = m.span(2)
+                          body = src[:start] + sym + src[end:]
+                      else:
+                          body = src + f'\nextern "C" void {sym}(void) {{}}\n'
+
+                      wrapper_code = (
+                          '#include <stdint.h>\n'
+                          '#include <stddef.h>\n'
+                          '#include "shim.h"\n'
+                          'extern "C" {\n'
+                          + body
+                          + f'\n}}\n'
+                      )
+
+                      gen_path = os.path.join("src", f"{sym}.cpp")
+                      with open(gen_path, "w", encoding="utf-8") as out:
+                          out.write(wrapper_code)
+
+                      chk = subprocess.run(
+                          ["clang++", "-std=c++17", "-fsyntax-only", "-Wno-everything", "-Isrc", "-Ic_sdk", "-Iscripts_c/Zuki_Cartel", gen_path],
+                          stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL,
+                      )
+                      if chk.returncode == 0:
+                          entries.append((fn, sym))
+                      else:
+                          os.remove(gen_path)
+
+          with open("src/cs_registry.inc", "w", encoding="utf-8") as reg:
+              reg.write("// Auto-generated C/C++ script registry\n")
+              reg.write('extern "C" {\n')
+              for _, sym in entries:
+                  reg.write(f"void {sym}(void);\n")
+              reg.write("}\n\n")
+              reg.write("typedef void (*ZkScriptFn)(void);\n")
+              reg.write("static const ZkScriptFn kCScripts[] = {\n")
+              for _, sym in entries:
+                  reg.write(f"  {sym},\n")
+              reg.write("};\n")
+              reg.write("static const char* const kCScriptNames[] = {\n")
+              for fn, _ in entries:
+                  safe_name = fn.replace("\\", "\\\\").replace('"', '\\"')
+                  reg.write(f'  "{safe_name}",\n')
+              reg.write("};\n")
+              reg.write("static const size_t kCScriptCount = sizeof(kCScripts) / sizeof(kCScripts[0]);\n")
+          PY
+
+      - name: Get OpenOrbis PS4 toolchain
+        run: |
+          set -euo pipefail
+          OO="$RUNNER_TEMP/oo"
+          mkdir -p "$OO"
+
+          # The git repo has no binaries; the release assets have them.
+          REPO=https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain
+          URL=$(curl -fsSIL -o /dev/null -w '%{url_effective}' "$REPO/releases/latest")
+          TAG="${URL##*/}"
+          echo "Latest OpenOrbis release: $TAG"
+
+          if curl -fsSL "$REPO/releases/download/${TAG}/${TAG}.tar.gz" -o "$RUNNER_TEMP/oo.tar.gz"; then
+            tar -xzf "$RUNNER_TEMP/oo.tar.gz" -C "$OO"
+          else
+            echo "Default asset name not found, listing release assets..."
+            curl -fsSL "$REPO/releases/expanded_assets/${TAG}" \
+              | grep -oE 'href="[^"]*/releases/download/[^"]+"' | sed -E 's/^href="//; s/"$//' | sort -u > "$RUNNER_TEMP/assets.txt" || true
+            cat "$RUNNER_TEMP/assets.txt"
+            while read -r rel; do
+              case "$rel" in
+                *.tar.gz|*.zip|*.tgz)
+                  f="$RUNNER_TEMP/asset_$(basename "$rel")"
+                  curl -fsSL "https://github.com${rel}" -o "$f"
+                  case "$f" in
+                    *.zip) unzip -qo "$f" -d "$OO" ;;
+                    *) tar -xzf "$f" -C "$OO" ;;
+                  esac ;;
+              esac
+            done < "$RUNNER_TEMP/assets.txt"
+          fi
+
+          # Use the link.x whose folder also has lib/crt1.o (the real toolkit root)
+          TOOLKIT=""
+          while read -r lx; do
+            d=$(dirname "$lx")
+            if [ -f "$d/lib/crt1.o" ]; then TOOLKIT="$d"; break; fi
+          done < <(find "$OO" -type f -name link.x)
+          if [ -z "$TOOLKIT" ]; then
+            echo "::error::no toolkit root with lib/crt1.o found"
+            find "$OO" -maxdepth 3 | head -60
+            exit 1
+          fi
+
+          pick() { find "$TOOLKIT/bin" -type f -name "$1" 2>/dev/null | grep -i linux | head -n1 || true; }
+          FSELF=$(pick create-fself)
+          GP4=$(pick create-gp4)
+          PKGTOOL=$(pick PkgTool.Core)
+          for v in FSELF GP4 PKGTOOL; do
+            if [ -z "${!v}" ]; then
+              echo "::error::tool missing in release: $v"
+              find "$TOOLKIT/bin" -maxdepth 2 | head -40
+              exit 1
+            fi
+          done
+          chmod +x "$FSELF" "$GP4" "$PKGTOOL"
+          test -f "$TOOLKIT/lib/crt1.o" || { echo "::error::lib/crt1.o missing"; exit 1; }
+          RIGHT=$(find "$OO" -type f -name right.sprx | head -n1 || true)
+
+          # PkgTool.Core (.NET) wants ICU and OpenSSL 1.1; ubuntu-22.04 ships OpenSSL 3. Best effort.
+          sudo apt-get install -y libicu70 || true
+          sudo apt-get install -y libssl1.1 2>/dev/null || {
+            curl -fsSL -o "$RUNNER_TEMP/libssl1.1.deb" \
+              https://security.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2.24_amd64.deb \
+              && sudo dpkg -i "$RUNNER_TEMP/libssl1.1.deb" || echo "libssl1.1 not installed (continuing)"
+          }
+
+          {
+            echo "OO_PS4_TOOLKIT=$TOOLKIT"
+            echo "OO_PS4_TOOLCHAIN=$TOOLKIT"
+            echo "FSELF=$FSELF"
+            echo "GP4TOOL=$GP4"
+            echo "PKGTOOL=$PKGTOOL"
+            echo "RIGHT_SPRX=$RIGHT"
+          } >> "$GITHUB_ENV"
+          echo "Toolkit: $TOOLKIT"
+          ls "$TOOLKIT/bin/linux" || true
+
+      - name: Compile installer app (eboot) and menu plugin (PRX)
+        env:
+          GAME_TITLE_IDS: ${{ inputs.game_title_ids }}
+        run: |
+          set -euo pipefail
+          rm -rf build && mkdir -p build/eboot build/prx pkg_out eboot
+
+          cat > eboot/cfg.h <<EOF
+          #define ZK_TITLE_IDS "${GAME_TITLE_IDS// /}"
+          EOF
+
+          cat > eboot/main.cpp <<'ZOKII_EOF'
+          #include <stdio.h>
+          #include <string.h>
+          #include <string>
+          #include <vector>
+          #include <sys/stat.h>
+          #include "cfg.h"
+
+          extern "C" {
+          typedef struct { char pad[45]; char message[3075]; } zk_notify_t;
+          int zk_Notify(int, zk_notify_t*, size_t, int) __attribute__((weak)) __asm__("sceKernelSendNotificationRequest");
+          unsigned int zk_Sleep(unsigned int) __attribute__((weak)) __asm__("sceKernelSleep");
+          }
+
+          static void mk(const char* p) { mkdir(p, 0777); }
+
+          static bool slurp(const char* p, std::string& o) {
+            FILE* f = fopen(p, "rb");
+            if (!f) return false;
+            char b[4096];
+            size_t n;
+            while ((n = fread(b, 1, sizeof(b), f)) > 0) o.append(b, n);
+            fclose(f);
+            return true;
+          }
+
+          static bool spit(const char* p, const std::string& d) {
+            FILE* f = fopen(p, "wb");
+            if (!f) return false;
+            size_t w = fwrite(d.data(), 1, d.size(), f);
+            fclose(f);
+            return w == d.size();
+          }
+
+          static bool copy_file(const char* s, const char* d) {
+            std::string b;
+            return slurp(s, b) && !b.empty() && spit(d, b);
+          }
+
+          static std::string trim(const std::string& s) {
+            size_t a = s.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) return "";
+            size_t b = s.find_last_not_of(" \t\r\n");
+            return s.substr(a, b - a + 1);
+          }
+
+          static std::vector<std::string> split_lines(const std::string& s) {
+            std::vector<std::string> out;
+            std::string cur;
+            for (char c : s) {
+              if (c == '\n') { out.push_back(cur); cur.clear(); }
+              else if (c != '\r') cur += c;
+            }
+            if (!cur.empty()) out.push_back(cur);
+            return out;
+          }
+
+          static void add_plugin(std::string& ini, const std::string& section, const std::string& prx) {
+            std::vector<std::string> ls = split_lines(ini);
+            const std::string header = "[" + section + "]";
+            int at = -1;
+            for (size_t i = 0; i < ls.size(); i++)
+              if (trim(ls[i]) == header) { at = (int)i; break; }
+            if (at >= 0) {
+              for (size_t j = at + 1; j < ls.size(); j++) {
+                std::string t = trim(ls[j]);
+                if (!t.empty() && t[0] == '[') break;
+                if (t == prx) return;
+              }
+              ls.insert(ls.begin() + at + 1, prx);
+            } else {
+              if (!ls.empty() && !trim(ls.back()).empty()) ls.push_back("");
+              ls.push_back(header);
+              ls.push_back(prx);
+            }
+            ini.clear();
+            for (auto& l : ls) { ini += l; ini += "\n"; }
+          }
+
+          int main() {
+            const char* PRX = "/data/GoldHEN/plugins/zokii_menu.prx";
+            const char* INI = "/data/GoldHEN/plugins.ini";
+            mk("/data");
+            mk("/data/zokii");
+            mk("/data/zokii/scripts");
+            mk("/data/GoldHEN");
+            mk("/data/GoldHEN/plugins");
+
+            bool a = copy_file("/app0/assets/natives.txt", "/data/zokii/natives.txt");
+            bool b = copy_file("/app0/assets/zokii_menu.prx", PRX);
+
+            std::string ini;
+            slurp(INI, ini);
+            std::string ids = ZK_TITLE_IDS, cur;
+            ids += ",";
+            for (char c : ids) {
+              if (c == ',') { if (!cur.empty()) add_plugin(ini, cur, PRX); cur.clear(); }
+              else cur += c;
+            }
+            bool c = spit(INI, ini);
+
+            char msg[256];
+            snprintf(msg, sizeof(msg), "Zokii Menu: natives=%s plugin=%s ini=%s",
+                     a ? "OK" : "FAIL", b ? "OK" : "FAIL", c ? "OK" : "FAIL");
+            spit("/data/zokii/install_log.txt", std::string(msg) + "\n");
+
+            if (zk_Notify) {
+              zk_notify_t req;
+              memset(&req, 0, sizeof(req));
+              strncpy(req.message, msg, sizeof(req.message) - 1);
+              zk_Notify(0, &req, sizeof(req), 0);
+            }
+            if (zk_Sleep) zk_Sleep(3);
+            return 0;
+          }
+          ZOKII_EOF
+
+          OO="$OO_PS4_TOOLKIT"
+          export OO_PS4_TOOLCHAIN="$OO"
+          CXXF=(-target x86_64-pc-freebsd12-elf -fno-stack-protector -fPIC -funwind-tables
+                -isysroot "$OO" -isystem "$OO/include" -nostdinc++ -isystem "$OO/include/c++/v1"
+                -std=gnu++17 -O2 -w -Isrc -Ic_sdk -Iscripts_c/Zuki_Cartel)
+          LDF=(-m elf_x86_64 -pie --eh-frame-hdr -L"$OO/lib")
+          FSELF_ARGS=(--paid 0x3800000000000011)
+
+          # 1) eboot.bin: small installer app (official crt1.o startup)
+          clang++ "${CXXF[@]}" -c eboot/main.cpp -o build/eboot/main.o
+          ld.lld "${LDF[@]}" --script "$OO/link.x" build/eboot/main.o -lc -lkernel -lc++ "$OO/lib/crt1.o" -o build/eboot.elf
+          (cd build && "$FSELF" -in=eboot.elf -out=eboot.oelf --eboot "eboot.bin" "${FSELF_ARGS[@]}")
+
+          # 2) zokii_menu.prx: the real menu, loaded into the game by GoldHEN.
+          #    link.x is copied and patched so we get __zk_init_start/__zk_init_end (static constructors).
+          cp "$OO/link.x" build/link_zk.x
+          sed -i 's|\*(\.init_array);|__zk_init_start = .; *(.init_array); __zk_init_end = .;|' build/link_zk.x
+          if ! grep -q '__zk_init_start' build/link_zk.x; then
+            echo "::warning::link.x was not patched, static constructors will not run"
+          fi
+          for f in src/*.cpp; do
+            clang++ "${CXXF[@]}" -c "$f" -o "build/prx/$(basename "$f" .cpp).o"
+          done
+          ld.lld "${LDF[@]}" --script build/link_zk.x build/prx/*.o \
+            -lc -lkernel -lc++ -lScePad -lSceUserService -o build/zokii_menu.elf
+          (cd build && "$FSELF" -in=zokii_menu.elf -out=zokii_menu.oelf --lib=zokii_menu.prx "${FSELF_ARGS[@]}")
+
+          for f in build/eboot.bin build/zokii_menu.prx; do
+            test -s "$f" || { echo "::error::$f was not produced"; exit 1; }
+            magic=$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')
+            echo "$f magic=$magic size=$(stat -c %s "$f")"
+            if [ "$magic" != "4f153d1d" ]; then echo "::warning::$f does not start with the SELF magic"; fi
+          done
+      - name: Build real PS4 PKG
+        env:
+          TITLE_ID: ${{ inputs.title_id }}
+          APP_TITLE: ${{ inputs.app_title }}
+        run: |
+          set -euo pipefail
+          export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
+          if ! [[ "$TITLE_ID" =~ ^[A-Z0-9]{9}$ ]]; then
+            echo "::error::title_id must be exactly 9 characters, A-Z and 0-9 only (got '$TITLE_ID')"
+            exit 1
+          fi
+          CONTENT_ID="IV0000-${TITLE_ID}_00-ZOKIIMENU0000000"
+
+          ROOT="$PWD/build/pkgroot"
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT/sce_sys" "$ROOT/assets"
+          cp build/eboot.bin "$ROOT/eboot.bin"
+          cp build/zokii_menu.prx "$ROOT/assets/zokii_menu.prx"
+          cp data/natives.txt "$ROOT/assets/natives.txt"
+
+          python3 - "$ROOT/sce_sys/icon0.png" <<'PY'
+          import struct, sys, zlib
+          w = h = 512
+          rows = []
+          for y in range(h):
+              v = 30 + y * 60 // h
+              rows.append(b"\x00" + bytes([v // 2, v, v * 2 % 256]) * w)
+          def chunk(t, d):
+              c = struct.pack(">I", len(d)) + t + d
+              return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+          png = (b"\x89PNG\r\n\x1a\n"
+                 + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                 + chunk(b"IDAT", zlib.compress(b"".join(rows), 9))
+                 + chunk(b"IEND", b""))
+          open(sys.argv[1], "wb").write(png)
+          PY
+
+          cd "$ROOT"
+          SFO=sce_sys/param.sfo
+          "$PKGTOOL" sfo_new "$SFO"
+          "$PKGTOOL" sfo_setentry "$SFO" APP_TYPE --type Integer --maxsize 4 --value 1
+          "$PKGTOOL" sfo_setentry "$SFO" APP_VER --type Utf8 --maxsize 8 --value '01.00'
+          "$PKGTOOL" sfo_setentry "$SFO" ATTRIBUTE --type Integer --maxsize 4 --value 0
+          "$PKGTOOL" sfo_setentry "$SFO" CATEGORY --type Utf8 --maxsize 4 --value 'gd'
+          "$PKGTOOL" sfo_setentry "$SFO" CONTENT_ID --type Utf8 --maxsize 48 --value "$CONTENT_ID"
+          "$PKGTOOL" sfo_setentry "$SFO" DOWNLOAD_DATA_SIZE --type Integer --maxsize 4 --value 0
+          "$PKGTOOL" sfo_setentry "$SFO" SYSTEM_VER --type Integer --maxsize 4 --value 0
+          "$PKGTOOL" sfo_setentry "$SFO" TITLE --type Utf8 --maxsize 128 --value "$APP_TITLE"
+          "$PKGTOOL" sfo_setentry "$SFO" TITLE_ID --type Utf8 --maxsize 12 --value "$TITLE_ID"
+          "$PKGTOOL" sfo_setentry "$SFO" VERSION --type Utf8 --maxsize 8 --value '01.00'
+
+          FILES="eboot.bin sce_sys/param.sfo sce_sys/icon0.png assets/zokii_menu.prx assets/natives.txt"
+          if [ -n "${RIGHT_SPRX:-}" ] && [ -f "$RIGHT_SPRX" ]; then
+            mkdir -p sce_sys/about
+            cp "$RIGHT_SPRX" sce_sys/about/right.sprx
+            FILES="$FILES sce_sys/about/right.sprx"
+          fi
+          "$GP4TOOL" -out pkg.gp4 --content-id="$CONTENT_ID" --files "$FILES"
+          "$PKGTOOL" pkg_build pkg.gp4 .
+
+          OUT=$(ls -1 ./*.pkg | head -n1)
+          test -s "$OUT"
+          cd - > /dev/null
+          cp "$ROOT/$(basename "$OUT")" "pkg_out/${TITLE_ID}_ZokiiMenu.pkg"
+          cp build/zokii_menu.prx pkg_out/zokii_menu.prx
+          cp data/natives.txt pkg_out/natives.txt
+          ls -l pkg_out
+
+      - name: Upload PKG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zokii-Menu-PKG-${{ inputs.title_id }}
+          path: |
+            pkg_out/*.pkg
+            pkg_out/zokii_menu.prx
+            pkg_out/natives.txt
+          if-no-files-found: error
